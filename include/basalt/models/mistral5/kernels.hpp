@@ -24,6 +24,7 @@ constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
 constexpr int kIdxDim = 128;         ///< the indexer's head width
+constexpr int kIdxTopkMergeFan = 8;  ///< candidate lists merged per block before the row's final select
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
 constexpr int kGdpV = 64;            ///< its value width
@@ -63,6 +64,9 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Split the prompt router input in one pass. The first n values are hi = bf16(x),
+/// the next n are bf16(x - hi) for the correction product.
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
 /// Masked weighted latent sum: out[r] = sum_{j: ids_peer[r * k + j] >= 0} w[r][j] * e[r * k + j].
 void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
                      void* stream);
@@ -90,7 +94,8 @@ struct MoeBell {
     uint32_t abort;
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
-constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
+constexpr int kPeerRowsBase = 64;            ///< rows of a window the card-to-card exchange always takes
+constexpr int kPeerRows = 128;               ///< the most it takes, when the batch windows are that wide (a wider window uses the host)
 constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // ---- the peer card's experts without the host: flags and rows go card to card
 //
@@ -101,6 +106,14 @@ constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
 constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
 constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// The wires of a layer's second card, when two second cards share the layer (PeerLink::has is then 1 or 2 a pair).
+struct PeerSide {
+    unsigned long long* go = nullptr;           ///< that card's flag for the layer
+    int32_t* ids = nullptr;                     ///< that card's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< that card's [kPeerRows][width] latent rows
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by that card to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], that card's rows by pair
+};
 /// One layer's wires as the main card's kernels see them.
 struct PeerLink {
     unsigned long long* go = nullptr;           ///< the peer's flag for the layer
@@ -110,8 +123,9 @@ struct PeerLink {
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
     const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
     const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
-    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where a peer computes the expert (1: this link's card, 2: `second`)
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    PeerSide second;                            ///< a second card for the same layer (go null: none)
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {
@@ -260,9 +274,11 @@ struct SdsaCache {
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    /// Optional independent stride for `idx` when split from `kv` (e.g., hybrid idx-in-VRAM + kv-in-host-VMM); 0 uses `cs`.
+    int64_t idx_cs = 0;
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
@@ -286,20 +302,43 @@ constexpr size_t idx_panel_query_bytes(int rows) {
 /// into MMA-order panels. `keys` holds at least idx_panel_key_bytes(count) bytes and `queries` at least
 /// idx_panel_query_bytes(rows) bytes; both must be 16-byte aligned.
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
+/// Pack query panels for `rows` (positive multiple of 32) and causal keys [0, count) split at `k_split`
+/// (positive multiple of 128) into separate `keys_lo` and `keys_hi` buffers (16-byte aligned).
+void idx_panels_split(const SdsaCache& c, int k_split, int count, const float* qf, int rows, float* queries,
+                      uint32_t* keys_lo, uint32_t* keys_hi, void* stream);
 /// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+/// Score a 32-aligned subrange against one key-panel slice [k_offset, k_offset + k_count), writing columns [0, k_count).
+/// `panel_k_offset` is the absolute key index at `keys[0]` (multiple of 128; 0 for a full panel buffer).
+void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
+                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream,
+                             int panel_k_offset = 0);
+/// Row group width (multiple of 32, capped to max_pass) for K-chunked prompt indexer passes.
+int idx_kchunk_rows(int max_pass, void* stream);
+/// Select top_k candidates for K-chunk index `kc` from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).
+void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int k_chunk, int kc,
+                     int chunks, void* scratch, void* stream);
+/// Merge K-chunk candidate lists into sel [rows][top_k] in ascending position order (bit-identical to idx_topk).
+void idx_topk_kchunk_merge(const int32_t* pos, int rows, int top_k, int k_chunk, int chunks, int32_t* sel,
+                           void* scratch, void* stream);
+/// Select 2,048 positions per four-head query in ascending order. The rows are consecutive and end at live - 1.
+/// Screen 128 rows in the 512K and 1M buckets or 32 rows in 1M. Requires 32 * ld score floats, rows * 2048
+/// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
+                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
-/// is selected in two stages over several blocks, with the same result as one block.
+/// is selected over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
-/// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
+/// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates, counts and
+/// histograms of the long rows split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
